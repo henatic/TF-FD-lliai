@@ -7,14 +7,13 @@ import torch.nn.functional as F
 import torch.hub as hub
 from torchvision.models import vgg19
 from torchvision.models.feature_extraction import create_feature_extractor, get_graph_node_names
-from nas_supernet import EdgeSupernet
 
 def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github', return_nodes=None):
     if hub_repo is not None:
         print(f"Loading {name} from {hub_source} hub: {hub_repo}")
         net = torch.hub.load(hub_repo, name, source=hub_source, pretrained=True)
         
-        # Dynamically adapt the final classification layer for CIFAR-100 (or other num_class)
+        # Dynamically adapt the final classification layer for CIFAR-100
         if hasattr(net, 'fc'):
             in_features = net.fc.in_features
             net.fc = nn.Linear(in_features, num_class)
@@ -26,18 +25,14 @@ def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github',
         # AUTO-DISCOVERY: If no manual mapping is provided, figure it out dynamically
         if return_nodes is None:
             print("Auto-discovering distillation nodes...")
-            return_nodes, stage_channels = auto_discover_nodes(net)
+            return_nodes = auto_discover_nodes(net)
             print(f"Discovered mapping: {return_nodes}")
-        else:
-            stage_channels = None
             
-        # Wrap the model and initialize the 1x1 projectors
-        net = HubModelWrapper(net, return_nodes, stage_channels)
+        # Wrap the model for distillation compatibility (6-tuple output)
+        net = HubModelWrapper(net, return_nodes)
     else:
         # Fallback to local offline custom architectures
-        if name == 'edge_supernet':
-            net = EdgeSupernet(num_classes=num_class)
-        elif name == 'vgg19':
+        if name == 'vgg19':
             net = VGG_Supernet(num_classes=num_class)
         elif name == 'vgg19_slim':
             net = VGG_Slim(num_classes=num_class)
@@ -50,7 +45,6 @@ def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github',
         else:
             raise Exception('Model name does not exist.')
 
-    # Apply hardware parallelization
     if cuda:
         net = torch.nn.DataParallel(net).cuda()
     else:
@@ -60,9 +54,8 @@ def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github',
 
 def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
     """
-    Passes a dummy tensor through the model to track feature map shapes,
-    automatically maps the stage boundaries for distillation, and extracts
-    channel dimensions for 1x1 projection layers.
+    Passes a dummy tensor through the model to track feature map shapes
+    and automatically maps the stage boundaries for distillation.
     """
     # Force eval mode to prevent BatchNorm variance crashes on small dummy batches
     model.eval()
@@ -103,29 +96,27 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
                 if node_name != train_nodes[-1]: 
                     feat_node = node_name
 
-    # Append the final spatial layer if it wasn't caught by a resolution drop
-    if last_4d_node not in stage_boundaries:
+    # Fallback: if the network has fewer than 4 pooling stages, duplicate the deepest node
+    while len(stage_boundaries) < 4:
         stage_boundaries.append(last_4d_node)
 
     # Fallback: if no 2D flattening node is found, use the final 4D node
     if feat_node is None:
         feat_node = last_4d_node
 
-    # Build a dynamic dictionary for ANY number of stages and extract channel depths
-    distillation_nodes = {}
-    stage_channels = []
-    
-    for i, node in enumerate(stage_boundaries):
-        distillation_nodes[node] = f'stage_{i}'
-        stage_channels.append(features[node].shape[1])
-        
-    distillation_nodes[feat_node] = 'feat'
-    distillation_nodes[train_nodes[-1]] = 'out'
+    distillation_nodes = {
+        stage_boundaries[0]: 'stem',
+        stage_boundaries[1]: 'rb1',
+        stage_boundaries[2]: 'rb2',
+        stage_boundaries[3]: 'rb3',
+        feat_node: 'feat',
+        train_nodes[-1]: 'out'
+    }
     
     # Return the model to train mode before exiting
     model.train()
     
-    return distillation_nodes, stage_channels
+    return distillation_nodes
 
 class HubModelWrapper(nn.Module):
     def __init__(self, base_model, return_nodes, stage_channels=None):

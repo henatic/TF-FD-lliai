@@ -109,6 +109,25 @@ def main():
 
 	# Dynamically assign node mappings based on the requested model architecture
 	distillation_nodes = None
+	if args.hub_repo is not None:
+		if 'resnet' in args.s_name:
+			distillation_nodes = {
+				'maxpool': 'stem',
+				'layer1': 'rb1',
+				'layer2': 'rb2',
+				'layer3': 'rb3',
+				'flatten': 'feat',
+				'fc': 'out'
+			}
+		elif 'vgg' in args.s_name:
+			distillation_nodes = {
+				'features.9': 'stem',    # End of Block 2 (128 channels)
+				'features.18': 'rb1',    # End of Block 3 (256 channels)
+				'features.27': 'rb2',    # End of Block 4 (512 channels)
+				'features.36': 'rb3',    # End of Block 5 (512 channels)
+				'flatten': 'feat',
+				'classifier.6': 'out'    # Final Linear layer
+			}
 
 	logging.info('----------- Network Initialization --------------')
 	snet = define_tsnet(
@@ -419,52 +438,82 @@ def train(train_loader, nets, optimizer, criterions, epoch):
     top1 = AverageMeter()
     top5 = AverageMeter()
 
-    end = time.time()
+	end = time.time()
+	for i, (img, target) in enumerate(train_loader, start=1):
+		data_time.update(time.time() - end)
 
-    # 4. BATCH ITERATION
-    for i, (img, target) in enumerate(train_loader):
-        data_time.update(time.time() - end)
-        img, target = img.cuda(), target.cuda()
+		if args.cuda:
+			img = img.cuda(non_blocking=True)
+			target = target.cuda(non_blocking=True)
 
-        # --- FORWARD PASS ---
-        # Dynamic 3-tuple unpacking supports any network depth
-        stages_s, feat_s, out_s = snet(img)
-        
-        if tnet is not None:
-            with torch.no_grad():
-                stages_t, feat_t, out_t = tnet(img)
-        else:
-            stages_t, feat_t, out_t = None, None, None
+		if args.kd_mode in ['sobolev', 'lwm']:
+			img.requires_grad = True
 
-        # --- LOSS CALCULATIONS ---
-        # Base classification loss
-        cls_loss = criterions['criterionCls'](out_s, target)
-        
-        kd_loss = 0.0
-        # Dynamic Teacher-Free Distillation (Tf-FD)
-        if tnet is not None and args.kd_mode == 'tfd':
-            inter_loss = 0.0
-            intra_loss = 0.0
-            
-            # Inter-Layer Alignment (Student vs Teacher)
-            for s_feat in stages_s:
-                for t_feat in stages_t:
-                    inter_loss += inter_fd(s_feat, t_feat)
-                    
-            # Intra-Layer Self-Regularization (Student vs Student)
-            for s_feat in stages_s:
-                intra_loss += intra_fd(s_feat)
-                
-            # Apply warm-up factor and lambdas
-            warm_up = args.kd_warm_up if hasattr(args, 'kd_warm_up') else (epoch / 20.0)
-            kd_loss = warm_up * (args.lambda_inter * inter_loss + args.lambda_intra * intra_loss)
+		stem_s, rb1_s, rb2_s, rb3_s, feat_s, out_s = snet(img)
+		stem_t, rb1_t, rb2_t, rb3_t, feat_t, out_t = tnet(img)
 
-        loss = cls_loss + kd_loss
+		cls_loss = criterionCls(out_s, target)
+		if args.kd_mode in ['logits', 'st']:
+			kd_loss = criterionKD(out_s, out_t.detach()) * args.lambda_kd
+		elif args.kd_mode in ['tfd']:
+			kd_loss = (inter_fd(rb1_s[1], rb2_s[1]) + 
+					   inter_fd(rb1_s[1], rb3_s[1]) + 
+					   inter_fd(rb2_s[1], rb3_s[1])) / 3.0 * args.lambda_inter
+			kd_loss += (intra_fd(rb1_s[1]) + intra_fd(rb2_s[1]) + intra_fd(rb3_s[1])) / 3.0 * args.lambda_intra
+			
+		elif args.kd_mode in ['tfd+']:
+			kd_loss = F.kl_div(F.log_softmax(out_s/4, dim=1), F.softmax(out_t.detach()/4, dim=1), reduction='batchmean') * 4 * 4 * args.lambda_kd
+			kd_loss += (inter_fd(rb1_s[1], rb2_s[1]) + 
+					    inter_fd(rb1_s[1], rb3_s[1]) + 
+					    inter_fd(rb2_s[1], rb3_s[1])) / 3.0 * args.lambda_inter
+			kd_loss += (intra_fd(rb1_s[1]) + intra_fd(rb2_s[1]) + intra_fd(rb3_s[1])) / 3.0 * args.lambda_intra
+		elif args.kd_mode in ['fitnet', 'nst']:
+			kd_loss = criterionKD(rb3_s[1], rb3_t[1].detach()) * args.lambda_kd
+		elif args.kd_mode in ['at', 'sp']:
+			kd_loss = (criterionKD(rb1_s[1], rb1_t[1].detach()) +
+					   criterionKD(rb2_s[1], rb2_t[1].detach()) +
+					   criterionKD(rb3_s[1], rb3_t[1].detach())) / 3.0 * args.lambda_kd
+		elif args.kd_mode in ['pkt', 'rkd', 'cc']:
+			kd_loss = criterionKD(feat_s, feat_t.detach()) * args.lambda_kd
+		elif args.kd_mode in ['fsp']:
+			kd_loss = (criterionKD(stem_s[1], rb1_s[1], stem_t[1].detach(), rb1_t[1].detach()) +
+					   criterionKD(rb1_s[1],  rb2_s[1], rb1_t[1].detach(),  rb2_t[1].detach()) +
+					   criterionKD(rb2_s[1],  rb3_s[1], rb2_t[1].detach(),  rb3_t[1].detach())) / 3.0 * args.lambda_kd
+		elif args.kd_mode in ['ab']:
+			kd_loss = (criterionKD(rb1_s[0], rb1_t[0].detach()) +
+					   criterionKD(rb2_s[0], rb2_t[0].detach()) +
+					   criterionKD(rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
+		elif args.kd_mode in ['sobolev']:
+			kd_loss = criterionKD(out_s, out_t, img, target) * args.lambda_kd
+		elif args.kd_mode in ['lwm']:
+			kd_loss = criterionKD(out_s, rb2_s[1], out_t, rb2_t[1], target) * args.lambda_kd
+		elif args.kd_mode in ['irg']:
+			kd_loss = criterionKD([rb2_s[1], rb3_s[1], feat_s, out_s],
+								  [rb2_t[1].detach(),
+								   rb3_t[1].detach(),
+								   feat_t.detach(),
+								   out_t.detach()]) * args.lambda_kd
+		elif args.kd_mode in ['vid', 'afd']:
+			kd_loss = (criterionKD[1](rb1_s[1], rb1_t[1].detach()) +
+					   criterionKD[2](rb2_s[1], rb2_t[1].detach()) +
+					   criterionKD[3](rb3_s[1], rb3_t[1].detach())) / 3.0 * args.lambda_kd
+		elif args.kd_mode in ['ofd']:
+			kd_loss = (criterionKD[1](rb1_s[0], rb1_t[0].detach()) +
+					   criterionKD[2](rb2_s[0], rb2_t[0].detach()) +
+					   criterionKD[3](rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
+		else:
+			raise Exception('Invalid kd mode...')
+		loss = cls_loss + min(1, epoch/args.kd_warm_up) * kd_loss
 
-        # --- BACKWARD PASS ---
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+		prec1, prec5 = accuracy(out_s, target, topk=(1,5))
+		cls_losses.update(cls_loss.item(), img.size(0))
+		kd_losses.update(kd_loss.item(), img.size(0))
+		top1.update(prec1.item(), img.size(0))
+		top5.update(prec5.item(), img.size(0))
+
+		optimizer.zero_grad()
+		loss.backward()
+		optimizer.step()
 
         # --- UPDATE METERS ---
         prec1, prec5 = accuracy(out_s, target, topk=(1, 5))
@@ -640,22 +689,25 @@ def intra_fd(f_s):
 
 def inter_fd(f_s, f_t):
     """
-    Dynamically aligns spatial resolution and channel depth between 
-    any two arbitrary feature maps before calculating MSE.
+    Dynamically aligns both channel depth and spatial resolution 
+    between any two arbitrary feature maps before calculating MSE.
     """
-    s_C, s_H = f_s.shape[1], f_s.shape[2]
-    t_C, t_H = f_t.shape[1], f_t.shape[2]
-    
-    # 1. Align Channel Depth (Fallback for native models bypassing 1x1 wrappers)
-    min_C = min(s_C, t_C)
-    f_s_aligned = f_s[:, :min_C, :, :]
-    f_t_aligned = f_t[:, :min_C, :, :]
+    # 1. Align Channels (C)
+    min_C = min(f_s.shape[1], f_t.shape[1])
+    f_s_sliced = f_s[:, :min_C, :, :]
+    f_t_sliced = f_t[:, :min_C, :, :]
     
     # 2. Align Spatial Dimensions (H, W)
+    s_H, t_H = f_s_sliced.shape[2], f_t_sliced.shape[2]
     if s_H > t_H:
-        f_s_aligned = F.adaptive_avg_pool2d(f_s_aligned, (t_H, t_H))
+        f_s_aligned = F.adaptive_avg_pool2d(f_s_sliced, (t_H, t_H))
+        f_t_aligned = f_t_sliced
     elif s_H < t_H:
-        f_t_aligned = F.adaptive_avg_pool2d(f_t_aligned, (s_H, s_H))
+        f_s_aligned = f_s_sliced
+        f_t_aligned = F.adaptive_avg_pool2d(f_t_sliced, (s_H, s_H))
+    else:
+        f_s_aligned = f_s_sliced
+        f_t_aligned = f_t_sliced
         
     return F.mse_loss(f_s_aligned, f_t_aligned.detach())
 
