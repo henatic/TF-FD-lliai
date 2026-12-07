@@ -8,7 +8,8 @@ import torch.hub as hub
 from torchvision.models import vgg19
 from torchvision.models.feature_extraction import create_feature_extractor, get_graph_node_names
 
-def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github', return_nodes=None):
+def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github', return_nodes=None,
+                 input_size=32):
     if hub_repo is not None:
         print(f"Loading {name} from {hub_source} hub: {hub_repo}")
         net = torch.hub.load(hub_repo, name, source=hub_source, pretrained=True)
@@ -25,10 +26,12 @@ def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github',
         # AUTO-DISCOVERY: If no manual mapping is provided, figure it out dynamically
         if return_nodes is None:
             print("Auto-discovering distillation nodes...")
-            return_nodes = auto_discover_nodes(net)
+            return_nodes = auto_discover_nodes(
+                net, input_shape=(2, 3, input_size, input_size)
+            )
             print(f"Discovered mapping: {return_nodes}")
             
-        # Wrap the model for distillation compatibility (6-tuple output)
+        # Wrap the model to expose intermediate feature stages and logits.
         net = HubModelWrapper(net, return_nodes)
     else:
         # Fallback to local offline custom architectures
@@ -57,7 +60,7 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
     Passes a dummy tensor through the model to track feature map shapes
     and automatically maps the stage boundaries for distillation.
     """
-    # Force eval mode to prevent BatchNorm variance crashes on small dummy batches
+    was_training = model.training
     model.eval()
     
     train_nodes, _ = get_graph_node_names(model)
@@ -85,7 +88,7 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
                 h = feat.shape[2]
                 if h < current_h:
                     # The resolution dropped, so the PREVIOUS node was the end of the stage
-                    if last_4d_node is not None:
+                    if last_4d_node is not None and last_4d_node not in stage_boundaries:
                         stage_boundaries.append(last_4d_node)
                     current_h = h
                 last_4d_node = node_name
@@ -96,8 +99,7 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
                 if node_name != train_nodes[-1]: 
                     feat_node = node_name
 
-    # Fallback: if the network has fewer than 4 pooling stages, duplicate the deepest node
-    while len(stage_boundaries) < 4:
+    if not stage_boundaries and last_4d_node is not None:
         stage_boundaries.append(last_4d_node)
 
     # Fallback: if no 2D flattening node is found, use the final 4D node
@@ -105,16 +107,15 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
         feat_node = last_4d_node
 
     distillation_nodes = {
-        stage_boundaries[0]: 'stem',
-        stage_boundaries[1]: 'rb1',
-        stage_boundaries[2]: 'rb2',
-        stage_boundaries[3]: 'rb3',
-        feat_node: 'feat',
-        train_nodes[-1]: 'out'
+        node: f'stage_{index}'
+        for index, node in enumerate(stage_boundaries)
+        if node is not None
     }
+    if feat_node is not None and feat_node not in distillation_nodes:
+        distillation_nodes[feat_node] = 'feat'
+    distillation_nodes[train_nodes[-1]] = 'out'
     
-    # Return the model to train mode before exiting
-    model.train()
+    model.train(was_training)
     
     return distillation_nodes
 

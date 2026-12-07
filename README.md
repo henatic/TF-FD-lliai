@@ -82,7 +82,15 @@ Run TF-FD using that configuration without training a separate base model:
 python train_kd.py --use_pretrained_vgg --s_name vgg19_slim --student_config nas_vgg19_config.json --kd_mode tfd --note pretrained-vgg19-tfd
 ```
 
-The distilled student is saved as `student_model_best.pth.tar` under the experiment directory. The `tfd` mode follows the existing teacher-free feature-distillation implementation; use `--kd_mode tfd+` when the teacher logits should also contribute to the loss.
+For another Torch Hub model, pass its Hub repository and model entry-point name with `--hub_repo`, `--s_name`, and (for teacher-based KD) `--t_name`. Feature nodes are selected from known ResNet/VGG layouts or auto-discovered for other CNNs. Set `--input_size 224 --normalization imagenet` for standard ImageNet-pretrained CNN input conventions; the defaults preserve the original CIFAR-sized input and normalization.
+
+The distilled student is saved as `model_best.pth.tar` under the experiment directory. Pure `tfd` does not construct or run a teacher. Use `--kd_mode tfd+` when teacher logits should also contribute to the loss; this mode requires student and teacher classifiers to have matching class dimensions.
+
+### Tf-FD tuple count and runtime
+
+`--num_tuples` selects the number of intermediate feature stages used by Tf-FD, up to the number exposed by the model. Intra-stage regularization scales approximately linearly with the selected stages. Inter-stage regularization compares every stage pair, so it performs `k * (k - 1) / 2` pairwise comparisons for `k` stages (quadratic growth). The memory and time cost also depends on each stage's feature-map size.
+
+More tuples do not guarantee higher accuracy: they add constraints and compute, but can help or hurt depending on the model, dataset, and loss weights. Compare tuple counts using the same seed, data split, training budget, and evaluation procedure; record both elapsed time and validation accuracy rather than assuming accuracy improves monotonically.
 
 Tf-FD:
 

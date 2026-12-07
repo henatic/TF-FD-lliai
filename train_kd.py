@@ -2,7 +2,6 @@ from __future__ import absolute_import
 from __future__ import print_function
 from __future__ import division
 import os
-import shutil
 import sys
 import time
 import logging
@@ -14,16 +13,13 @@ import math
 from itertools import chain
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch.backends.cudnn as cudnn
 import torchvision.transforms as transforms
 import torchvision.datasets as dst
-from utils import *
-from utils import AverageMeter, accuracy, transform_time
+from utils import AverageMeter, accuracy
 from utils import load_pretrained_model, save_checkpoint
 from utils import create_exp_dir, count_parameters_in_MB
-from nas_supernet import EdgeSupernet, NASChoiceBlock
 from network import define_tsnet
 from network import initialize_vgg19_supernet
 from kd_losses import *
@@ -49,6 +45,10 @@ parser.add_argument('--momentum', type=float, default=0.9, help='momentum')
 parser.add_argument('--weight_decay', type=float, default=5e-4, help='weight decay')
 parser.add_argument('--num_class', type=int, default=100, help='number of classes')
 parser.add_argument('--cuda', type=int, default=1)
+parser.add_argument('--input_size', type=int, default=32,
+                    help='square input size; use 224 for standard ImageNet-pretrained CNNs')
+parser.add_argument('--normalization', type=str, choices=['cifar', 'imagenet'], default='cifar',
+                    help='input normalization statistics')
 
 # others
 parser.add_argument('--seed', type=int, default=2, help='random seed')
@@ -102,19 +102,115 @@ logging.getLogger().addHandler(fh)
 
 
 def unpack_model_output(output):
-    """Normalizes both legacy 6-tuple and dynamic N-tuple outputs into (stages, feat, out)."""
+    """Normalize legacy and dynamic model outputs and select the requested feature stages."""
     if len(output) == 3:
         stages, feat, out = output
-        return stages, feat, out
-    if len(output) == 6:
+        stages = list(stages)
+    elif len(output) == 6:
         stem, rb1, rb2, rb3, feat, out = output
-        # Extract the post-activation tensors from the legacy 6-tuple
         stages = [stem[1], rb1[1], rb2[1], rb3[1]]
-        return stages[-args.num_tuples:], feat, out
-    raise RuntimeError(f'Unexpected model output length: {len(output)}')
+    else:
+        raise RuntimeError(f'Unexpected model output length: {len(output)}')
+
+    stages = stages[-args.num_tuples:]
+    if not stages:
+        raise RuntimeError('The model did not return any intermediate feature stages.')
+    return stages, feat, out
+
+
+def compute_kd_loss(stages_s, feat_s, out_s, stages_t, feat_t, out_t, img, target, criterionKD):
+    """Calculate the selected KD objective from normalized model outputs."""
+    if args.kd_mode in ['tfd', 'tfd+']:
+        intra_loss = sum(intra_fd(stage) for stage in stages_s) / len(stages_s)
+        inter_loss = stages_s[0].new_zeros(())
+        num_pairs = 0
+        for index_i in range(len(stages_s)):
+            for index_j in range(index_i + 1, len(stages_s)):
+                inter_loss = inter_loss + inter_fd(stages_s[index_i], stages_s[index_j])
+                num_pairs += 1
+        if num_pairs:
+            inter_loss = inter_loss / num_pairs
+
+        kd_loss = inter_loss * args.lambda_inter + intra_loss * args.lambda_intra
+        if args.kd_mode == 'tfd+':
+            if out_t is None:
+                raise ValueError('TFD+ requires teacher logits; select a teacher model.')
+            if out_s.shape != out_t.shape:
+                raise ValueError(
+                    'TFD+ requires student and teacher logits with matching class dimensions; '
+                    f'got {tuple(out_s.shape)} and {tuple(out_t.shape)}.'
+                )
+            kd_loss = kd_loss + F.kl_div(
+                F.log_softmax(out_s / 4, dim=1),
+                F.softmax(out_t.detach() / 4, dim=1),
+                reduction='batchmean'
+            ) * 16 * args.lambda_kd
+        return kd_loss
+
+    if out_t is None:
+        raise ValueError(f'KD mode {args.kd_mode!r} requires a teacher model.')
+
+    if args.kd_mode in ['logits', 'st']:
+        return criterionKD(out_s, out_t.detach()) * args.lambda_kd
+    if args.kd_mode in ['fitnet', 'nst']:
+        return criterionKD(stages_s[-1], stages_t[-1].detach()) * args.lambda_kd
+    if args.kd_mode in ['at', 'sp', 'ab']:
+        stage_count = min(len(stages_s), len(stages_t))
+        if not stage_count:
+            raise ValueError(f'{args.kd_mode} requires matching intermediate feature stages.')
+        return sum(
+            criterionKD(stages_s[index], stages_t[index].detach())
+            for index in range(stage_count)
+        ) / stage_count * args.lambda_kd
+    if args.kd_mode in ['pkt', 'rkd', 'cc']:
+        return criterionKD(feat_s, feat_t.detach()) * args.lambda_kd
+    if args.kd_mode == 'fsp':
+        pair_count = min(len(stages_s), len(stages_t)) - 1
+        if pair_count < 1:
+            raise ValueError('FSP requires at least two matching feature stages.')
+        return sum(
+            criterionKD(stages_s[index], stages_s[index + 1],
+                        stages_t[index].detach(), stages_t[index + 1].detach())
+            for index in range(pair_count)
+        ) / pair_count * args.lambda_kd
+    if args.kd_mode == 'sobolev':
+        return criterionKD(out_s, out_t, img, target) * args.lambda_kd
+    if args.kd_mode == 'lwm':
+        index_s = max(0, len(stages_s) - 2)
+        index_t = max(0, len(stages_t) - 2)
+        return criterionKD(out_s, stages_s[index_s], out_t, stages_t[index_t], target) * args.lambda_kd
+    if args.kd_mode == 'irg':
+        if min(len(stages_s), len(stages_t)) < 2:
+            raise ValueError('IRG requires at least two matching feature stages.')
+        return criterionKD(
+            [stages_s[-2], stages_s[-1], feat_s, out_s],
+            [stages_t[-2].detach(), stages_t[-1].detach(), feat_t.detach(), out_t.detach()]
+        ) * args.lambda_kd
+    if args.kd_mode in ['vid', 'afd', 'ofd']:
+        stage_pairs = list(zip(stages_s[-3:], stages_t[-3:], criterionKD[1:]))
+        if not stage_pairs:
+            raise ValueError(f'{args.kd_mode} requires matching feature stages and loss modules.')
+        return sum(
+            criterion(student, teacher.detach())
+            for student, teacher, criterion in stage_pairs
+        ) / len(stage_pairs) * args.lambda_kd
+    raise ValueError(f'Invalid KD mode: {args.kd_mode}')
 
 
 def main():
+    if args.num_tuples < 1:
+        raise ValueError('--num_tuples must be at least 1.')
+    if args.input_size < 1:
+        raise ValueError('--input_size must be at least 1.')
+    if args.use_pretrained_vgg and args.use_local_checkpoints:
+        raise ValueError('--use_pretrained_vgg and --use_local_checkpoints cannot be used together.')
+    if args.use_pretrained_vgg and args.s_name not in ('vgg19', 'vgg19_slim'):
+        raise ValueError('--use_pretrained_vgg requires --s_name vgg19 or vgg19_slim.')
+    if args.student_config and not args.use_pretrained_vgg:
+        raise ValueError('--student_config requires --use_pretrained_vgg.')
+    if args.student_config and args.s_name != 'vgg19_slim':
+        raise ValueError('--student_config requires --s_name vgg19_slim.')
+
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     if args.cuda:
@@ -124,87 +220,65 @@ def main():
     logging.info("args = %s", args)
     logging.info("unparsed_args = %s", unparsed)
 
-    # Dynamically assign separate node mappings for student and teacher
-    s_nodes = get_dynamic_nodes(args.s_name, args.num_tuples) if args.hub_repo is not None else None
+    # Keep student and teacher sources independent so a local pretrained VGG
+    # student can still use a Hub teacher for non-TFD modes.
+    s_hub_repo = None if args.use_pretrained_vgg else args.hub_repo
+    s_nodes = get_dynamic_nodes(args.s_name, args.num_tuples) if s_hub_repo is not None else None
     t_nodes = get_dynamic_nodes(args.t_name, args.num_tuples) if args.hub_repo is not None else None
-    
-    if args.hub_repo is not None:
-        # 1. Define Student Nodes
-        if 'resnet' in args.s_name:
-            s_nodes = {
-                'maxpool': 'stem',
-                'layer1': 'rb1',
-                'layer2': 'rb2',
-                'layer3': 'rb3',
-                'flatten': 'feat',
-                'fc': 'out'
-            }
-        elif 'vgg' in args.s_name:
-            s_nodes = {
-                'features.9': 'stem',
-                'features.18': 'rb1',
-                'features.27': 'rb2',
-                'features.36': 'rb3',
-                'flatten': 'feat',
-                'classifier.6': 'out'
-            }
-            
-        # 2. Define Teacher Nodes
-        if 'resnet' in args.t_name:
-            t_nodes = {
-                'maxpool': 'stem',
-                'layer1': 'rb1',
-                'layer2': 'rb2',
-                'layer3': 'rb3',
-                'flatten': 'feat',
-                'fc': 'out'
-            }
-        elif 'vgg' in args.t_name:
-            t_nodes = {
-                'features.9': 'stem',    # End of Block 2
-                'features.18': 'rb1',    # End of Block 3
-                'features.27': 'rb2',    # End of Block 4
-                'features.36': 'rb3',    # End of Block 5
-                'flatten': 'feat',
-                'classifier.6': 'out'
-            }
 
     logging.info('----------- Network Initialization --------------')
     snet = define_tsnet(
         name=args.s_name, 
         num_class=args.num_class, 
         cuda=args.cuda,
-        hub_repo=args.hub_repo,
+        hub_repo=s_hub_repo,
         hub_source=args.hub_source,
-        return_nodes=s_nodes
+        return_nodes=s_nodes,
+        input_size=args.input_size
     )
     
-    # Skip local checkpoint loading if we are pulling a pre-trained model from the hub
-    if args.hub_repo is None:
+    if args.use_pretrained_vgg:
+        initialize_vgg19_supernet(snet)
+        if args.student_config:
+            with open(args.student_config, 'r') as config_file:
+                channel_config = json.load(config_file)
+            maximum_channels = snet.module.max_config
+            if (not isinstance(channel_config, list) or len(channel_config) != len(maximum_channels)
+                        or any(type(channel) is not int or channel < 1 or channel > maximum
+                           for channel, maximum in zip(channel_config, maximum_channels))):
+                raise ValueError(
+                    '--student_config must contain 16 integer channel widths between 1 and '
+                    'the corresponding VGG19 maximum.'
+                )
+            snet.module.discovered_config = channel_config
+    elif args.use_local_checkpoints:
         checkpoint = torch.load(args.s_init, map_location='cpu')
         load_pretrained_model(snet, checkpoint['net'])
         
     logging.info('Student: %s', snet)
     logging.info('Student param size = %fMB', count_parameters_in_MB(snet))
 
-    tnet = define_tsnet(
-        name=args.t_name, 
-        num_class=args.num_class, 
-        cuda=args.cuda,
-        hub_repo=args.hub_repo,
-        hub_source=args.hub_source,
-        return_nodes=t_nodes
-    )
-    
-    if args.hub_repo is None:
-        checkpoint = torch.load(args.t_model, map_location='cpu')
-        load_pretrained_model(tnet, checkpoint['net'])
-        
-    tnet.eval()
-    for param in tnet.parameters():
-        param.requires_grad = False
-    logging.info('Teacher: %s', tnet)
-    logging.info('Teacher param size = %fMB', count_parameters_in_MB(tnet))
+    tnet = None
+    if args.kd_mode != 'tfd':
+        tnet = define_tsnet(
+            name=args.t_name, 
+            num_class=args.num_class, 
+            cuda=args.cuda,
+            hub_repo=args.hub_repo,
+            hub_source=args.hub_source,
+            return_nodes=t_nodes,
+            input_size=args.input_size
+        )
+        if args.use_local_checkpoints:
+            checkpoint = torch.load(args.t_model, map_location='cpu')
+            load_pretrained_model(tnet, checkpoint['net'])
+        tnet.eval()
+        for param in tnet.parameters():
+            param.requires_grad = False
+        logging.info('Teacher: %s', tnet)
+        logging.info('Teacher param size = %fMB', count_parameters_in_MB(tnet))
+    else:
+        logging.info('Teacher-free TFD: skipping teacher construction and forward passes.')
     logging.info('-----------------------------------------------')
 
     # define loss functions
@@ -295,18 +369,40 @@ def main():
     else:
         raise Exception('Invalid dataset name...')
 
-    train_transform = transforms.Compose([
+    if args.normalization == 'imagenet':
+        mean = (0.485, 0.456, 0.406)
+        std = (0.229, 0.224, 0.225)
+
+    if args.input_size == 32:
+        train_size_transforms = [
             transforms.Pad(4, padding_mode='reflect'),
             transforms.RandomCrop(32),
+        ]
+        test_size_transforms = [transforms.CenterCrop(32)]
+    else:
+        resize_size = max(args.input_size, int(args.input_size * 256 / 224))
+        train_size_transforms = [
+            transforms.Resize(resize_size),
+            transforms.RandomCrop(args.input_size),
+        ]
+        test_size_transforms = [
+            transforms.Resize(resize_size),
+            transforms.CenterCrop(args.input_size),
+        ]
+
+    train_transform = transforms.Compose(
+        train_size_transforms + [
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
-            transforms.Normalize(mean=mean,std=std)
-        ])
-    test_transform = transforms.Compose([
-            transforms.CenterCrop(32),
+            transforms.Normalize(mean=mean, std=std),
+        ]
+    )
+    test_transform = transforms.Compose(
+        test_size_transforms + [
             transforms.ToTensor(),
-            transforms.Normalize(mean=mean,std=std)
-        ])
+            transforms.Normalize(mean=mean, std=std),
+        ]
+    )
 
     # define data loader
     train_loader = torch.utils.data.DataLoader(
@@ -332,6 +428,14 @@ def main():
         train_init(train_loader, nets, optimizer, criterions, 50)
         args.lambda_kd = 0.0
         logging.info('The second stage, softmax training......')
+
+    if args.kd_mode in ['tfd', 'tfd+']:
+        tuple_pairs = args.num_tuples * (args.num_tuples - 1) // 2
+        logging.info(
+            'TFD tuple cost: requested %d feature stages and up to %d pairwise inter-stage losses '
+            'per batch; intra-stage work scales linearly and pairwise work quadratically.',
+            args.num_tuples, tuple_pairs
+        )
 
     best_top1 = 0
     best_top5 = 0
@@ -407,13 +511,22 @@ def train_init(train_loader, nets, optimizer, criterions, total_epoch):
 
             cls_loss = criterionCls(out_s, target) * 0.0
             if args.kd_mode in ['fsp']:
-                kd_loss = (criterionKD(stem_s[1], rb1_s[1], stem_t[1].detach(), rb1_t[1].detach()) +
-                           criterionKD(rb1_s[1],  rb2_s[1], rb1_t[1].detach(),  rb2_t[1].detach()) +
-                           criterionKD(rb2_s[1],  rb3_s[1], rb2_t[1].detach(),  rb3_t[1].detach())) / 3.0 * args.lambda_kd
+                pair_count = min(len(stages_s), len(stages_t)) - 1
+                if pair_count < 1:
+                    raise ValueError('FSP initialization requires at least two feature stages.')
+                kd_loss = sum(
+                    criterionKD(stages_s[index], stages_s[index + 1],
+                                stages_t[index].detach(), stages_t[index + 1].detach())
+                    for index in range(pair_count)
+                ) / pair_count * args.lambda_kd
             elif args.kd_mode in ['ab']:
-                kd_loss = (criterionKD(rb1_s[0], rb1_t[0].detach()) +
-                           criterionKD(rb2_s[0], rb2_t[0].detach()) +
-                           criterionKD(rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
+                stage_count = min(len(stages_s), len(stages_t))
+                if not stage_count:
+                    raise ValueError('AB initialization requires matching feature stages.')
+                kd_loss = sum(
+                    criterionKD(stages_s[index], stages_t[index].detach())
+                    for index in range(stage_count)
+                ) / stage_count * args.lambda_kd
             else:
                 raise Exception('Invalid kd mode...')
             loss = cls_loss + min(1, epoch/args.kd_warm_up) * kd_loss
@@ -449,14 +562,12 @@ def train_init(train_loader, nets, optimizer, criterions, total_epoch):
 
 def train(train_loader, nets, optimizer, criterions, epoch):
     """
-    Executes one full training epoch for the NAS EdgeSupernet using Tf-FD.
+    Executes one full training epoch for the selected distillation objective.
     """
     snet, tnet = nets['snet'], nets['tnet']
     
-    # --- ADD THESE TWO LINES ---
     criterionCls = criterions['criterionCls']
     criterionKD  = criterions['criterionKD']
-    # ---------------------------
     
     # 1. SUPERNET WARM-UP & CONTROLLER PHASE
     # Dynamically find all NAS choices in the network
@@ -495,69 +606,15 @@ def train(train_loader, nets, optimizer, criterions, epoch):
             img.requires_grad = True
 
         stages_s, feat_s, out_s = unpack_model_output(snet(img))
-        stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+        if tnet is not None:
+            stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+        else:
+            stages_t, feat_t, out_t = [], None, None
 
         cls_loss = criterionCls(out_s, target)
-        
-        if args.kd_mode in ['logits', 'st']:
-            kd_loss = criterionKD(out_s, out_t.detach()) * args.lambda_kd
-        elif args.kd_mode in ['tfd', 'tfd+']:
-            intra_loss = sum(intra_fd(s) for s in stages_s) / len(stages_s)
-
-            inter_loss = 0.0
-            num_pairs = 0
-            for idx_i in range(len(stages_s)):
-                for idx_j in range(idx_i + 1, len(stages_s)):
-                    inter_loss += inter_fd(stages_s[idx_i], stages_s[idx_j])
-                    num_pairs += 1
-            if num_pairs > 0:
-                inter_loss = inter_loss / num_pairs
-
-            kd_loss = (inter_loss * args.lambda_inter) + (intra_loss * args.lambda_intra)
-
-            if args.kd_mode == 'tfd+':
-                kd_loss += F.kl_div(
-                    F.log_softmax(out_s / 4, dim=1),
-                    F.softmax(out_t.detach() / 4, dim=1),
-                    reduction='batchmean'
-                ) * 4 * 4 * args.lambda_kd
-        elif args.kd_mode in ['fitnet', 'nst']:
-            kd_loss = criterionKD(rb3_s[1], rb3_t[1].detach()) * args.lambda_kd
-        elif args.kd_mode in ['at', 'sp']:
-            kd_loss = (criterionKD(rb1_s[1], rb1_t[1].detach()) +
-                       criterionKD(rb2_s[1], rb2_t[1].detach()) +
-                       criterionKD(rb3_s[1], rb3_t[1].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['pkt', 'rkd', 'cc']:
-            kd_loss = criterionKD(feat_s, feat_t.detach()) * args.lambda_kd
-        elif args.kd_mode in ['fsp']:
-            kd_loss = (criterionKD(stem_s[1], rb1_s[1], stem_t[1].detach(), rb1_t[1].detach()) +
-                       criterionKD(rb1_s[1],  rb2_s[1], rb1_t[1].detach(),  rb2_t[1].detach()) +
-                       criterionKD(rb2_s[1],  rb3_s[1], rb2_t[1].detach(),  rb3_t[1].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['ab']:
-            kd_loss = (criterionKD(rb1_s[0], rb1_t[0].detach()) +
-                       criterionKD(rb2_s[0], rb2_t[0].detach()) +
-                       criterionKD(rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['sobolev']:
-            kd_loss = criterionKD(out_s, out_t, img, target) * args.lambda_kd
-        elif args.kd_mode in ['lwm']:
-            kd_loss = criterionKD(out_s, rb2_s[1], out_t, rb2_t[1], target) * args.lambda_kd
-        elif args.kd_mode in ['irg']:
-            kd_loss = criterionKD([rb2_s[1], rb3_s[1], feat_s, out_s],
-                                  [rb2_t[1].detach(),
-                                   rb3_t[1].detach(),
-                                   feat_t.detach(),
-                                   out_t.detach()]) * args.lambda_kd
-        elif args.kd_mode in ['vid', 'afd']:
-            kd_loss = (criterionKD[1](rb1_s[1], rb1_t[1].detach()) +
-                       criterionKD[2](rb2_s[1], rb2_t[1].detach()) +
-                       criterionKD[3](rb3_s[1], rb3_t[1].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['ofd']:
-            kd_loss = (criterionKD[1](rb1_s[0], rb1_t[0].detach()) +
-                       criterionKD[2](rb2_s[0], rb2_t[0].detach()) +
-                       criterionKD[3](rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
-        else:
-            raise Exception('Invalid kd mode...')
-            
+        kd_loss = compute_kd_loss(
+            stages_s, feat_s, out_s, stages_t, feat_t, out_t, img, target, criterionKD
+        )
         loss = cls_loss + min(1, epoch/args.kd_warm_up) * kd_loss
 
         prec1, prec5 = accuracy(out_s, target, topk=(1,5))
@@ -570,15 +627,6 @@ def train(train_loader, nets, optimizer, criterions, epoch):
         loss.backward()
         optimizer.step()
 
-        # --- UPDATE METERS ---
-        prec1, prec5 = accuracy(out_s, target, topk=(1, 5))
-        cls_losses.update(cls_loss.item(), img.size(0))
-
-        if isinstance(kd_loss, torch.Tensor):
-            kd_losses.update(kd_loss.item(), img.size(0))
-
-        top1.update(prec1.item(), img.size(0))
-        top5.update(prec5.item(), img.size(0))
         batch_time.update(time.time() - end)
         end = time.time()
 
@@ -606,10 +654,11 @@ def test(test_loader, nets, criterions, epoch):
     criterionKD  = criterions['criterionKD']
 
     snet.eval()
-    tnet.eval()
+    if tnet is not None:
+        tnet.eval()
     if args.kd_mode in ['vid', 'ofd']:
-        for i in range(1,4):
-            criterionKD[i].eval()
+        for criterion in criterionKD[1:]:
+            criterion.eval()
 
     end = time.time()
     for i, (img, target) in enumerate(test_loader, start=1):
@@ -620,72 +669,22 @@ def test(test_loader, nets, criterions, epoch):
         if args.kd_mode in ['sobolev', 'lwm']:
             img.requires_grad = True
             stages_s, feat_s, out_s = unpack_model_output(snet(img))
-            stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+            if tnet is not None:
+                stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+            else:
+                stages_t, feat_t, out_t = [], None, None
         else:
             with torch.no_grad():
                 stages_s, feat_s, out_s = unpack_model_output(snet(img))
-                stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+                if tnet is not None:
+                    stages_t, feat_t, out_t = unpack_model_output(tnet(img))
+                else:
+                    stages_t, feat_t, out_t = [], None, None
 
         cls_loss = criterionCls(out_s, target)
-        
-        if args.kd_mode in ['logits', 'st']:
-            kd_loss  = criterionKD(out_s, out_t.detach()) * args.lambda_kd
-        elif args.kd_mode in ['tfd', 'tfd+']:
-            intra_loss = sum(intra_fd(s) for s in stages_s) / len(stages_s)
-
-            inter_loss = 0.0
-            num_pairs = 0
-            for idx_i in range(len(stages_s)):
-                for idx_j in range(idx_i + 1, len(stages_s)):
-                    inter_loss += inter_fd(stages_s[idx_i], stages_s[idx_j])
-                    num_pairs += 1
-            if num_pairs > 0:
-                inter_loss = inter_loss / num_pairs
-
-            kd_loss = (inter_loss * args.lambda_inter) + (intra_loss * args.lambda_intra)
-
-            if args.kd_mode == 'tfd+':
-                kd_loss += F.kl_div(
-                    F.log_softmax(out_s / 4, dim=1),
-                    F.softmax(out_t.detach() / 4, dim=1),
-                    reduction='batchmean'
-                ) * 4 * 4 * args.lambda_kd
-        elif args.kd_mode in ['fitnet', 'nst']:
-            kd_loss = criterionKD(stages_s[2], stages_t[2].detach()) * args.lambda_kd
-        elif args.kd_mode in ['at', 'sp']:
-            kd_loss = (criterionKD(stages_s[0], stages_t[0].detach()) +
-                       criterionKD(stages_s[1], stages_t[1].detach()) +
-                       criterionKD(stages_s[2], stages_t[2].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['pkt', 'rkd', 'cc']:
-            kd_loss = criterionKD(feat_s, feat_t.detach()) * args.lambda_kd
-        elif args.kd_mode in ['fsp']:
-            kd_loss = (criterionKD(stem_s[1], rb1_s[1], stem_t[1].detach(), rb1_t[1].detach()) +
-                       criterionKD(rb1_s[1],  rb2_s[1], rb1_t[1].detach(),  rb2_t[1].detach()) +
-                       criterionKD(rb2_s[1],  rb3_s[1], rb2_t[1].detach(),  rb3_t[1].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['ab']:
-            kd_loss = (criterionKD(rb1_s[0], rb1_t[0].detach()) +
-                       criterionKD(rb2_s[0], rb2_t[0].detach()) +
-                       criterionKD(rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['sobolev']:
-            kd_loss = criterionKD(out_s, out_t, img, target) * args.lambda_kd
-        elif args.kd_mode in ['lwm']:
-            kd_loss = criterionKD(out_s, rb2_s[1], out_t, rb2_t[1], target) * args.lambda_kd
-        elif args.kd_mode in ['irg']:
-            kd_loss = criterionKD([rb2_s[1], rb3_s[1], feat_s, out_s],
-                                  [rb2_t[1].detach(),
-                                   rb3_t[1].detach(),
-                                   feat_t.detach(),
-                                   out_t.detach()]) * args.lambda_kd
-        elif args.kd_mode in ['vid', 'afd']:
-            kd_loss = (criterionKD[1](rb1_s[1], rb1_t[1].detach()) +
-                       criterionKD[2](rb2_s[1], rb2_t[1].detach()) +
-                       criterionKD[3](rb3_s[1], rb3_t[1].detach())) / 3.0 * args.lambda_kd
-        elif args.kd_mode in ['ofd']:
-            kd_loss = (criterionKD[1](rb1_s[0], rb1_t[0].detach()) +
-                       criterionKD[2](rb2_s[0], rb2_t[0].detach()) +
-                       criterionKD[3](rb3_s[0], rb3_t[0].detach())) / 3.0 * args.lambda_kd
-        else:
-            raise Exception('Invalid kd mode...')
+        kd_loss = compute_kd_loss(
+            stages_s, feat_s, out_s, stages_t, feat_t, out_t, img, target, criterionKD
+        )
 
         prec1, prec5 = accuracy(out_s, target, topk=(1,5))
         cls_losses.update(cls_loss.item(), img.size(0))
