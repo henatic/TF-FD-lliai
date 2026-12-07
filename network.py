@@ -5,24 +5,110 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.hub as hub
+from torchvision import models as tv_models
 from torchvision.models import vgg19
 from torchvision.models.feature_extraction import create_feature_extractor, get_graph_node_names
+
+
+def _replace_classifier(model, num_classes):
+    """Replace a common classification head while retaining its input width."""
+    for path in ('fc', 'classifier', 'head', 'heads.head', 'head.fc'):
+        parent = model
+        path_parts = path.split('.')
+        try:
+            for part in path_parts[:-1]:
+                parent = getattr(parent, part)
+            name = path_parts[-1]
+            head = getattr(parent, name)
+        except AttributeError:
+            continue
+
+        if isinstance(head, nn.Linear):
+            if head.out_features != num_classes:
+                setattr(
+                    parent, name,
+                    nn.Linear(head.in_features, num_classes, bias=head.bias is not None)
+                )
+            return
+
+        if isinstance(head, (nn.Sequential, nn.ModuleList)):
+            for index in range(len(head) - 1, -1, -1):
+                layer = head[index]
+                if isinstance(layer, nn.Linear):
+                    if layer.out_features != num_classes:
+                        head[index] = nn.Linear(
+                            layer.in_features, num_classes, bias=layer.bias is not None
+                        )
+                    return
+
+    raise ValueError(
+        'Could not find a supported linear classification head on the loaded model. '
+        'Use a model with an fc, classifier, head, heads.head, or head.fc layer.'
+    )
+
+def replace_classifier_head(net, num_class):
+    """Dynamically replaces the final classification layer across torchvision architectures."""
+    if hasattr(net, 'fc') and isinstance(net.fc, nn.Linear):
+        net.fc = nn.Linear(net.fc.in_features, num_class)
+    elif hasattr(net, 'classifier'):
+        if isinstance(net.classifier, nn.Linear):
+            net.classifier = nn.Linear(net.classifier.in_features, num_class)
+        elif isinstance(net.classifier, nn.Sequential):
+            for idx in range(len(net.classifier) - 1, -1, -1):
+                if isinstance(net.classifier[idx], nn.Linear):
+                    in_f = net.classifier[idx].in_features
+                    net.classifier[idx] = nn.Linear(in_f, num_class)
+                    break
+                elif isinstance(net.classifier[idx], nn.Conv2d):
+                    # Handles SqueezeNet-style Conv2d classifiers
+                    conv = net.classifier[idx]
+                    net.classifier[idx] = nn.Conv2d(
+                        conv.in_channels, num_class,
+                        kernel_size=conv.kernel_size, stride=conv.stride, padding=conv.padding
+                    )
+                    break
+    elif hasattr(net, 'head') and isinstance(net.head, nn.Linear):
+        net.head = nn.Linear(net.head.in_features, num_class)
+    elif hasattr(net, 'heads') and hasattr(net.heads, 'head') and isinstance(net.heads.head, nn.Linear):
+        net.heads.head = nn.Linear(net.heads.head.in_features, num_class)
+    else:
+        raise ValueError(f"Unsupported classifier structure for model: {type(net).__name__}")
+
+def _primary_tensor(value):
+    """Return the logits/features tensor from common model output containers."""
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, dict):
+        for key in ('logits', 'out'):
+            if key in value:
+                return _primary_tensor(value[key])
+        for item in value.values():
+            try:
+                return _primary_tensor(item)
+            except TypeError:
+                continue
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            try:
+                return _primary_tensor(item)
+            except TypeError:
+                continue
+    raise TypeError('Expected a tensor in the model output.')
+
 
 def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github', return_nodes=None,
                  input_size=32):
     if hub_repo is not None:
-        print(f"Loading {name} from {hub_source} hub: {hub_repo}")
-        net = torch.hub.load(hub_repo, name, source=hub_source, pretrained=True)
-        
-        # Dynamically adapt the final classification layer for CIFAR-100
-        if hasattr(net, 'fc'):
-            in_features = net.fc.in_features
-            net.fc = nn.Linear(in_features, num_class)
-        elif hasattr(net, 'classifier') and isinstance(net.classifier, nn.Sequential):
-            if isinstance(net.classifier[-1], nn.Linear):
-                in_features = net.classifier[-1].in_features
-                net.classifier[-1] = nn.Linear(in_features, num_class)
-                
+        if hub_repo == 'torchvision':
+            print(f"Loading {name} from local torchvision.models (weights='DEFAULT')")
+            net = tv_models.get_model(name, weights='DEFAULT')
+        else:
+            print(f"Loading {name} from {hub_source} hub: {hub_repo}")
+            net = torch.hub.load(hub_repo, name, source=hub_source, pretrained=True)
+
+        # Dynamically adapt the final classification layer for target num_class
+        replace_classifier_head(net, num_class)
+
         # AUTO-DISCOVERY: If no manual mapping is provided, figure it out dynamically
         if return_nodes is None:
             print("Auto-discovering distillation nodes...")
@@ -30,7 +116,7 @@ def define_tsnet(name, num_class, cuda=True, hub_repo=None, hub_source='github',
                 net, input_shape=(2, 3, input_size, input_size)
             )
             print(f"Discovered mapping: {return_nodes}")
-            
+
         # Wrap the model to expose intermediate feature stages and logits.
         net = HubModelWrapper(net, return_nodes)
     else:
@@ -62,24 +148,24 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
     """
     was_training = model.training
     model.eval()
-    
+
     train_nodes, _ = get_graph_node_names(model)
-    
+
     # Create an extractor that returns the output of every single node
     extractor = create_feature_extractor(model, return_nodes={n: n for n in train_nodes})
-    
+
     # Ensure the extractor is on CPU for the dummy pass to avoid CUDA memory bloat
     extractor = extractor.cpu()
     dummy_input = torch.randn(input_shape)
-    
+
     with torch.no_grad():
         features = extractor(dummy_input)
-        
+
     stage_boundaries = []
     current_h = input_shape[2]
     last_4d_node = None
     feat_node = None
-    
+
     # Iterate through the execution graph in order
     for node_name, feat in features.items():
         if isinstance(feat, torch.Tensor):
@@ -92,14 +178,15 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
                         stage_boundaries.append(last_4d_node)
                     current_h = h
                 last_4d_node = node_name
-                
+
             # Track the flattened feature vector
             elif feat.dim() == 2:
                 # Continuously update until the end to capture the final layer before 'out'
-                if node_name != train_nodes[-1]: 
+                if node_name != train_nodes[-1]:
                     feat_node = node_name
 
-    if not stage_boundaries and last_4d_node is not None:
+    # Always include the final 4D convolutional stage (handles models using mean([2, 3]) instead of pooling)
+    if last_4d_node is not None and last_4d_node not in stage_boundaries:
         stage_boundaries.append(last_4d_node)
 
     # Fallback: if no 2D flattening node is found, use the final 4D node
@@ -114,15 +201,22 @@ def auto_discover_nodes(model, input_shape=(2, 3, 32, 32)):
     if feat_node is not None and feat_node not in distillation_nodes:
         distillation_nodes[feat_node] = 'feat'
     distillation_nodes[train_nodes[-1]] = 'out'
-    
+
     model.train(was_training)
-    
+
     return distillation_nodes
 
 class HubModelWrapper(nn.Module):
     def __init__(self, base_model, return_nodes, stage_channels=None):
         super().__init__()
-        self.feature_extractor = create_feature_extractor(base_model, return_nodes=return_nodes)
+        was_training = base_model.training
+        base_model.eval()
+        try:
+            self.feature_extractor = create_feature_extractor(
+                base_model, return_nodes=return_nodes
+            )
+        finally:
+            base_model.train(was_training)
         
         # Build 1x1 projection layers to unify channel depths and prevent slicing data loss
         self.projectors = nn.ModuleList()
@@ -141,10 +235,11 @@ class HubModelWrapper(nn.Module):
         idx = 0
         for alias, tensor in features_dict.items():
             if alias == 'out':
-                out = tensor
+                out = _primary_tensor(tensor)
             elif alias == 'feat':
-                feat = tensor
+                feat = _primary_tensor(tensor)
             else:
+                tensor = _primary_tensor(tensor)
                 # Route the stage through its assigned 1x1 projection layer
                 if hasattr(self, 'projectors') and len(self.projectors) > idx:
                     tensor = self.projectors[idx](tensor)

@@ -68,21 +68,23 @@ class TfFD(nn.Module):
 ## Training
 Run train_kd.py for training Tf-FD in CIFAR datasets. 
 
-### Pretrained VGG19 and NAS
+### Pretrained models and NAS
 
-The NAS search can initialize its VGG19 supernet from torchvision's ImageNet weights and writes the latest channel configuration to `nas_vgg19_config.json`:
+Torch Hub models can be used as pretrained TFD students by passing the Hub repository and model entry-point name. The classifier is adapted to `--num_class`, and spatial feature stages are discovered from the model graph. For example, with the default torchvision Hub repository:
 
 ```bash
-python search.py
+python train_kd.py --s_name mobilenet_v3_large --kd_mode tfd --input_size 224 --normalization imagenet --note pretrained-mobilenet-tfd
 ```
 
-Run TF-FD using that configuration without training a separate base model:
+Use `--hub_repo` and `--hub_source` to select a different Hub repository or a local Hub checkout. For a model whose FX graph cannot be discovered automatically, pass JSON node maps using `--s_return_nodes` and, when needed, `--t_return_nodes`. Each map must associate FX node names with unique aliases: one or more `stage_*` aliases, plus `feat` and `out`. TFD currently requires CNN-style 4D spatial feature stages.
+
+The `--use_pretrained_vgg --s_name vgg19_slim --student_config <json>` path applies a VGG19-specific channel-width configuration. Its JSON must contain 16 integer widths bounded by the VGG19 layer maxima; `nas_vgg19_config.json` is an example. The current `search.py` searches the separate `EdgeSupernet` choice space and does not produce this VGG channel configuration. NAS for other pretrained architectures requires a model-specific search space and a configuration format that can be applied to that model; the generic TFD feature discovery does not itself make their architectures searchable.
+
+Example of applying the VGG19 channel configuration during TFD:
 
 ```bash
 python train_kd.py --use_pretrained_vgg --s_name vgg19_slim --student_config nas_vgg19_config.json --kd_mode tfd --note pretrained-vgg19-tfd
 ```
-
-For another Torch Hub model, pass its Hub repository and model entry-point name with `--hub_repo`, `--s_name`, and (for teacher-based KD) `--t_name`. Feature nodes are selected from known ResNet/VGG layouts or auto-discovered for other CNNs. Set `--input_size 224 --normalization imagenet` for standard ImageNet-pretrained CNN input conventions; the defaults preserve the original CIFAR-sized input and normalization.
 
 The distilled student is saved as `model_best.pth.tar` under the experiment directory. Pure `tfd` does not construct or run a teacher. Use `--kd_mode tfd+` when teacher logits should also contribute to the loss; this mode requires student and teacher classifiers to have matching class dimensions.
 

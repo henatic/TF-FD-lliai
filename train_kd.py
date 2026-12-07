@@ -35,6 +35,10 @@ parser.add_argument('--use_local_checkpoints', action='store_true',
                     help='use --s_init and --t_model instead of downloading pretrained Hub models')
 parser.add_argument('--use_pretrained_vgg', action='store_true', help='load VGG19 weights from torchvision instead of base checkpoints')
 parser.add_argument('--student_config', type=str, default='', help='JSON file containing a 16-layer NAS channel_config')
+parser.add_argument('--s_return_nodes', type=str, default='',
+                    help='optional JSON mapping of student FX node names to stage_0/.../feat/out')
+parser.add_argument('--t_return_nodes', type=str, default='',
+                    help='optional JSON mapping of teacher FX node names to stage_0/.../feat/out')
 
 # training hyper parameters
 parser.add_argument('--print_freq', type=int, default=50, help='frequency of showing training results on console')
@@ -58,8 +62,8 @@ parser.add_argument('--note', type=str, default='try', help='note for this run')
 parser.add_argument('--data_name', type=str,default='cifar100', help='name of dataset') # cifar10/cifar100
 parser.add_argument('--t_name', type=str, default='resnet50', help='Torch Hub teacher model name')
 parser.add_argument('--s_name', type=str, default='resnet18', help='Torch Hub student model name')
-parser.add_argument('--hub_repo', type=str, default='pytorch/vision:v0.10.0',
-                    help='Torch Hub repository used to download pretrained models')
+parser.add_argument('--hub_repo', type=str, default='torchvision',
+                    help="Use 'torchvision' for local torchvision.models, or a Torch Hub repo like 'pytorch/vision:v0.10.0'")
 parser.add_argument('--hub_source', type=str, default='github', choices=['github', 'local'])
 
 # hyperparameter
@@ -116,6 +120,32 @@ def unpack_model_output(output):
     if not stages:
         raise RuntimeError('The model did not return any intermediate feature stages.')
     return stages, feat, out
+
+
+def load_return_nodes(path):
+    """Load and validate an optional Torch FX node-to-alias mapping."""
+    if not path:
+        return None
+
+    with open(path, 'r') as node_file:
+        return_nodes = json.load(node_file)
+    if not isinstance(return_nodes, dict) or not return_nodes:
+        raise ValueError(f'{path} must contain a non-empty JSON object.')
+    if any(not isinstance(node, str) or not isinstance(alias, str)
+           for node, alias in return_nodes.items()):
+        raise ValueError(f'{path} must map string FX node names to string aliases.')
+
+    aliases = list(return_nodes.values())
+    if len(set(aliases)) != len(aliases):
+        raise ValueError(f'{path} must use a unique alias for each FX node.')
+    if 'out' not in aliases or 'feat' not in aliases:
+        raise ValueError(f'{path} must map nodes to both "feat" and "out".')
+    if not any(alias.startswith('stage_') for alias in aliases):
+        raise ValueError(f'{path} must map at least one node to a "stage_*" alias.')
+    if any(alias not in ('out', 'feat') and not alias.startswith('stage_')
+           for alias in aliases):
+        raise ValueError(f'{path} aliases must be "stage_*", "feat", or "out".')
+    return return_nodes
 
 
 def compute_kd_loss(stages_s, feat_s, out_s, stages_t, feat_t, out_t, img, target, criterionKD):
@@ -206,10 +236,16 @@ def main():
         raise ValueError('--use_pretrained_vgg and --use_local_checkpoints cannot be used together.')
     if args.use_pretrained_vgg and args.s_name not in ('vgg19', 'vgg19_slim'):
         raise ValueError('--use_pretrained_vgg requires --s_name vgg19 or vgg19_slim.')
+    if args.use_pretrained_vgg and args.input_size != 32:
+        raise ValueError('--use_pretrained_vgg requires --input_size 32.')
     if args.student_config and not args.use_pretrained_vgg:
         raise ValueError('--student_config requires --use_pretrained_vgg.')
     if args.student_config and args.s_name != 'vgg19_slim':
         raise ValueError('--student_config requires --s_name vgg19_slim.')
+    if args.use_local_checkpoints and (args.s_return_nodes or args.t_return_nodes):
+        raise ValueError('Custom FX node mappings cannot be used with --use_local_checkpoints.')
+    if args.use_pretrained_vgg and args.s_return_nodes:
+        raise ValueError('--s_return_nodes applies only to Torch Hub models.')
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -223,8 +259,8 @@ def main():
     # Keep student and teacher sources independent so a local pretrained VGG
     # student can still use a Hub teacher for non-TFD modes.
     s_hub_repo = None if args.use_pretrained_vgg else args.hub_repo
-    s_nodes = get_dynamic_nodes(args.s_name, args.num_tuples) if s_hub_repo is not None else None
-    t_nodes = get_dynamic_nodes(args.t_name, args.num_tuples) if args.hub_repo is not None else None
+    s_nodes = load_return_nodes(args.s_return_nodes)
+    t_nodes = load_return_nodes(args.t_return_nodes)
 
     logging.info('----------- Network Initialization --------------')
     snet = define_tsnet(
@@ -770,14 +806,15 @@ def adjust_lr(optimizer, epoch):
 
 
 def get_dynamic_nodes(model_name, num_tuples):
-    """Dynamically builds a return_nodes dict with `num_tuples` intermediate stages."""
-    if 'resnet' in model_name:
+    """Dynamically builds a return_nodes dict for known layouts, or returns None for auto-discovery."""
+    if model_name in ('resnet18', 'resnet34', 'resnet50', 'resnet101', 'resnet152'):
         candidates = ['maxpool', 'layer1', 'layer2', 'layer3', 'layer4']
         tail = {'flatten': 'feat', 'fc': 'out'}
-    elif 'vgg' in model_name:
+    elif model_name == 'vgg19':
         candidates = ['features.4', 'features.9', 'features.18', 'features.27', 'features.36']
         tail = {'flatten': 'feat', 'classifier.6': 'out'}
     else:
+        # Let auto_discover_nodes() handle MobileNet, EfficientNet, DenseNet, ConvNeXt, VGG-BN, etc.
         return None
 
     # Clamp to available layers so the feature extractor never crashes
